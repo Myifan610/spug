@@ -174,8 +174,10 @@ MESSAGES = {
     '请选择要上传的文件': 'Please select the file to upload',
     '请选择要发布的分支及Commit ID': 'Please select the branch and commit ID to deploy',
     '请选择要发布的版本': 'Please select the version to deploy',
+    '请选择要发布的申请': 'Please select the deploy requests to deploy',
     '请选择要回滚的版本': 'Please select the version to roll back to',
     '请选择要部署的主机': 'Please select the hosts to deploy',
+    '请至少选择一个应用': 'Please select at least one app',
     '请选择触发器类型': 'Please select the trigger type',
     '请选择连接地址': 'Please select the connection address',
     '账户名称': 'Account name',
@@ -266,6 +268,8 @@ _PATTERNS = [
      'The execution template "{0}" references this host, please remove the association before deleting the host'),
     (re.compile(r'^监控中心的任务【(.*?)】关联了该主机，请解除关联后再尝试删除该主机$', re.S),
      'The monitor task "{0}" references this host, please remove the association before deleting the host'),
+    (re.compile(r'^发布申请【(.*?)】当前状态不是待发布，无法批量发布$', re.S),
+     'Deploy request "{0}" is not ready to deploy and cannot be batch deployed'),
     (re.compile(r'^应用【(.*?)】在【(.*?)】的发布配置关联了该主机，请解除关联后再尝试删除该主机$', re.S),
      'The deploy configuration of app "{0}" in environment "{1}" references this host, please remove the association before deleting the host'),
     (re.compile(r'^已存在的主机名称【(.*?)】$', re.S),
@@ -411,6 +415,12 @@ def translate(text):
         translated = translate(inner)
         if translated != inner:
             return _EXCEPTION_PREFIX + translated
+    match = re.fullmatch(r'【([^】]+)】(.+)', text, re.S)
+    if match:
+        label, inner = match.groups()
+        translated = translate(inner)
+        if translated != inner:
+            return f'[{label}] {translated}'
     return text
 
 

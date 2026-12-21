@@ -23,10 +23,9 @@ import store from './store';
 import gStore from 'gStore';
 import lds from 'lodash';
 
-let gCurrent;
-
 function Console(props) {
   const el = useRef()
+  const currentRef = useRef()
   const outputs = useLocalStore(() => ({}));
   const [term] = useState(new Terminal());
   const [fitPlugin] = useState(new FitAddon());
@@ -40,7 +39,7 @@ function Console(props) {
   useEffect(props.request.mode === 'read' ? readDeploy : doDeploy, [])
 
   useEffect(() => {
-    gCurrent = current
+    currentRef.current = current
     term.options.disableStdin = true
     term.options.fontSize = 14
     term.options.lineHeight = 1.2
@@ -118,7 +117,7 @@ function Console(props) {
         if (!outputs[key]) return
         if (!lds.isNil(data)) {
           outputs[key].data += data
-          if (key === gCurrent) term.write(data)
+          if (key === currentRef.current) term.write(data)
         }
         if (!lds.isNil(status)) outputs[key].status = status;
       }
@@ -126,7 +125,7 @@ function Console(props) {
     socket.onerror = () => {
       const data = '\r\n\x1b[31mWebsocket connection failed!\x1b[0m'
       for (let key of Object.keys(outputs)) {
-        if (key === gCurrent) term.write(data)
+        if (key === currentRef.current) term.write(data)
         outputs[key].data += data
       }
     }
@@ -136,9 +135,9 @@ function Console(props) {
   function handleSwitch(key) {
     if (key === current) return
     setCurrent(key)
-    gCurrent = key
+    currentRef.current = key
     term.reset()
-    term.write(outputs[key].data)
+    term.write(outputs[key]?.data || '')
   }
 
   function handleTerminate() {
@@ -162,7 +161,10 @@ function Console(props) {
           onClick={() => setMiniMode(false)}>
           <div className={styles.header}>
             <div className={styles.title}>{props.request.name}</div>
-            <CloseOutlined onClick={() => store.showConsole(props.request, true)}/>
+            <CloseOutlined onClick={e => {
+              e.stopPropagation();
+              store.showConsole(props.request, true);
+            }}/>
           </div>
           <div className={styles.list}>
             {sides.map(item => (

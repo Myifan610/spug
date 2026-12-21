@@ -10,9 +10,11 @@ import { Select, DatePicker, Space } from 'antd';
 import { SearchForm, AuthDiv, AuthButton, Breadcrumb, AppSelector } from 'components';
 import Ext1Form from './Ext1Form';
 import Ext2Form from './Ext2Form';
+import BatchForm from './BatchForm';
 import Approve from './Approve';
 import ComTable from './Table';
 import Console from './Console';
+import BatchConsole from './BatchConsole';
 import BatchDelete from './BatchDelete';
 import Rollback from './Rollback';
 import { includes, t } from 'libs';
@@ -79,18 +81,23 @@ function Index() {
       </SearchForm>
       <ComTable/>
       <AppSelector
+        multiple
         visible={store.addVisible}
         onCancel={() => store.addVisible = false}
         onSelect={store.confirmAdd}/>
       {store.ext1Visible && <Ext1Form/>}
       {store.ext2Visible && <Ext2Form/>}
+      {store.batchAddVisible && <BatchForm/>}
       {store.batchVisible && <BatchDelete/>}
       {store.approveVisible && <Approve/>}
       {store.rollbackVisible && <Rollback/>}
-      {store.tabs.length > 0 && (
-        <Space className={styles.miniConsole}>
+      {(store.tabs.length > 0 || store.batchConsoles.length > 0) && (
+        <Space wrap className={styles.miniConsole}>
           {store.tabs.map(item => (
             <Console key={item.id} request={item}/>
+          ))}
+          {store.batchConsoles.map(batch => (
+            <BatchConsole key={batch.batch_id} batch={batch}/>
           ))}
         </Space>
       )}

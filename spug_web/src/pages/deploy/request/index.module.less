@@ -13,6 +13,9 @@
   bottom: 12px;
   right: 24px;
   align-items: flex-end;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  max-width: calc(100vw - 48px);
   z-index: 999;
 }
 
@@ -28,6 +31,75 @@
   }
   :global(.ant-upload-list-item) {
     margin: 0;
+  }
+}
+
+.batchSectionHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 4px 0 12px 0;
+  padding-top: 12px;
+  border-top: 1px solid #f0f0f0;
+
+  .batchSectionTitle {
+    font-weight: 500;
+    color: rgba(0, 0, 0, 0.85);
+  }
+}
+
+.batchCardList {
+  max-height: 440px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.batchAppCard {
+  border: 1px solid #e8e8e8;
+  border-radius: 4px;
+  margin-bottom: 12px;
+  background: #fff;
+
+  .batchAppHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    background: #fafafa;
+    border-bottom: 1px solid #f0f0f0;
+  }
+
+  .batchAppName {
+    font-weight: 500;
+    color: rgba(0, 0, 0, 0.85);
+  }
+
+  .batchAppKey {
+    font-size: 12px;
+    color: #999;
+  }
+
+  .batchAppBody {
+    padding: 14px;
+  }
+
+  .batchFormRow {
+    display: flex;
+    align-items: center;
+  }
+
+  .batchFormLabel {
+    width: 110px;
+    flex-shrink: 0;
+    color: rgba(0, 0, 0, 0.75);
+    text-align: right;
+    padding-right: 12px;
+  }
+
+  .batchErrorText {
+    margin: 6px 0 0 110px;
+    color: #ff4d4f;
+    font-size: 12px;
   }
 }
 

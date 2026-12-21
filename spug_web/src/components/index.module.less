@@ -214,10 +214,43 @@
     background: #e6f7ff;
   }
 
+  .appItemSelected {
+    background: #e6f7ff;
+    border: 1px solid #91d5ff;
+  }
+
+  .envMenuItem {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+
+    .envMenuText {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding-right: 8px;
+    }
+  }
+
+  .selectAllBar {
+    padding: 0 16px 10px 16px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid #f0f0f0;
+  }
+
   .tips {
     margin-top: 32px;
     color: #888;
   }
+}
+
+.appSelectorFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
 }
 
 

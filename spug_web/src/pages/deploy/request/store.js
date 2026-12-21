@@ -16,6 +16,9 @@ class Store {
   @observable tabs = [];
   @observable isFetching = false;
   @observable addVisible = false;
+  @observable batchAddVisible = false;
+  @observable batchDeploys = [];
+  @observable batchConsoles = [];
   @observable ext1Visible = false;
   @observable ext2Visible = false;
   @observable batchVisible = false;
@@ -57,15 +60,29 @@ class Store {
   fetchInfo = (id) => {
     http.get('/api/deploy/request/info/', {params: {id}})
       .then(res => {
-        for (let item of this.records) {
-          if (item.id === id) {
-            Object.assign(item, res, {key: Date.now()})
-            break
-          }
-        }
+        this.records = this.records.map(item => (
+          item.id === id ? Object.assign({}, item, res) : item
+        ));
       })
       .then(this._updateCounter)
   }
+
+  applyStatusUpdates = (statusMap) => {
+    if (!statusMap) return;
+    let changed = false;
+    this.records = this.records.map(item => {
+      const update = statusMap[String(item.id)];
+      if (!update) return item;
+      changed = true;
+      return Object.assign({}, item, {
+        status: update.status,
+        status_alias: update.status_alias,
+        deploy_status: update.deploy_status,
+        reason: update.reason,
+      });
+    });
+    if (changed) this._updateCounter();
+  };
 
   _updateCounter = () => {
     const counter = {'all': 0, '-3': 0, '0': 0, '1': 0, '3': 0, '99': 0};
@@ -74,7 +91,7 @@ class Store {
       if (['-1', '2'].includes(item['status'])) {
         counter['99'] += 1
       } else {
-        counter[item['status']] += 1
+        counter[item['status']] = (counter[item['status']] || 0) + 1
       }
     }
     this.counter = counter
@@ -97,10 +114,20 @@ class Store {
     }
   };
 
-  confirmAdd = (deploy) => {
-    const {id, app_id, host_ids, require_upload} = deploy;
+  confirmAdd = (deployOrList) => {
+    if (Array.isArray(deployOrList)) {
+      if (deployOrList.length === 0) return;
+      if (deployOrList.length === 1) {
+        return this.confirmAdd(deployOrList[0]);
+      }
+      this.batchDeploys = deployOrList;
+      this.batchAddVisible = true;
+      this.addVisible = false;
+      return;
+    }
+    const {id, app_id, host_ids, require_upload} = deployOrList;
     this.record = {app_id, deploy_id: id, app_host_ids: host_ids, require_upload};
-    if (deploy.extend === '1') {
+    if (deployOrList.extend === '1') {
       this.ext1Visible = true
     } else {
       this.ext2Visible = true
@@ -140,6 +167,16 @@ class Store {
     }
   }
 
+  showBatchConsole = (batch, isClose) => {
+    const index = lds.findIndex(this.batchConsoles, x => x.batch_id === batch.batch_id);
+    if (isClose) {
+      if (index !== -1) this.batchConsoles.splice(index, 1);
+      this.fetchRecords();
+    } else if (index === -1) {
+      this.batchConsoles.push(batch);
+    }
+  };
+
   readConsole = (info) => {
     const index = lds.findIndex(this.tabs, x => x.id === info.id);
     if (index === -1) {
@@ -149,7 +186,8 @@ class Store {
   };
 
   leaveConsole = () => {
-    this.tabs = []
+    this.tabs = [];
+    this.batchConsoles = [];
   }
 }
 

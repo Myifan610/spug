@@ -5,18 +5,21 @@
  */
 import React, { useState } from 'react';
 import { observer } from 'mobx-react';
-import { BranchesOutlined, BuildOutlined, TagOutlined, PlusOutlined, TagsOutlined } from '@ant-design/icons';
+import { BranchesOutlined, BuildOutlined, TagOutlined, PlusOutlined, TagsOutlined, RocketOutlined } from '@ant-design/icons';
 import { Radio, Modal, Popover, Tag, Tooltip, Button, Space, message } from 'antd';
 import { http, hasPermission, t } from 'libs';
 import { Action, AuthButton, TableCard } from 'components';
 import HostSelector from './HostSelector';
+import BatchDeployModal from './BatchDeployModal';
 import S from './index.module.less';
 import store from './store';
 import moment from 'moment';
 import lds from 'lodash';
 
 function ComTable() {
-  const [request, setRequest] = useState()
+  const [request, setRequest] = useState();
+  const [selectedRowKeys, setSelectedRowKeys] = useState([]);
+  const [batchDeployVisible, setBatchDeployVisible] = useState(false);
 
   const columns = [{
     title: t('申请标题'),
@@ -221,17 +224,41 @@ function ComTable() {
     if (request) setRequest()
   }
 
+  function handleBatchDeploySuccess(res) {
+    setSelectedRowKeys([]);
+    setBatchDeployVisible(false);
+    store.showBatchConsole(res);
+    store.fetchRecords();
+  }
+
+  const canBatchDeploy = hasPermission('deploy.request.do') && ['all', '1'].includes(store.f_status);
+  const dataById = lds.keyBy(store.dataSource, 'id');
+  const validSelectedKeys = canBatchDeploy
+    ? selectedRowKeys.filter(id => dataById[id] && dataById[id].status === '1')
+    : [];
+  const selectedRequests = validSelectedKeys.map(id => dataById[id]);
+
+  const rowSelection = canBatchDeploy ? {
+    selectedRowKeys: validSelectedKeys,
+    preserveSelectedRowKeys: true,
+    onChange: keys => setSelectedRowKeys(keys),
+    getCheckboxProps: record => ({
+      disabled: record.status !== '1',
+    }),
+  } : undefined;
+
   return (
     <React.Fragment>
       <TableCard
         tKey="dr"
-        rowKey={row => row.key || row.id}
+        rowKey="id"
         title={t('申请列表')}
         columns={columns}
         scroll={{x: 1500}}
         tableLayout="auto"
         loading={store.isFetching}
         dataSource={store.dataSource}
+        rowSelection={rowSelection}
         onReload={store.fetchRecords}
         actions={[
           <AuthButton
@@ -239,6 +266,17 @@ function ComTable() {
             type="primary"
             icon={<PlusOutlined/>}
             onClick={() => store.addVisible = true}>{t('新建申请')}</AuthButton>,
+          canBatchDeploy && (
+            <AuthButton
+              auth="deploy.request.do"
+              type="primary"
+              ghost
+              icon={<RocketOutlined/>}
+              disabled={selectedRequests.length === 0}
+              onClick={() => setBatchDeployVisible(true)}>
+              {selectedRequests.length > 0 ? t('批量发布({})', selectedRequests.length) : t('批量发布')}
+            </AuthButton>
+          ),
           <Radio.Group value={store.f_status} onChange={e => store.f_status = e.target.value}>
             <Radio.Button value="all">{t('全部({})', store.counter['all'] || 0)}</Radio.Button>
             <Radio.Button value="0">{t('待审核({})', store.counter['0'] || 0)}</Radio.Button>
@@ -247,7 +285,7 @@ function ComTable() {
             <Radio.Button value="-3">{t('发布异常({})', store.counter['-3'] || 0)}</Radio.Button>
             <Radio.Button value="99">{t('其他({})', store.counter['99'] || 0)}</Radio.Button>
           </Radio.Group>
-        ]}
+        ].filter(Boolean)}
         pagination={{
           showSizeChanger: true,
           showLessItems: true,
@@ -263,6 +301,13 @@ function ComTable() {
           deploy_status={request.deploy_status}
           onOk={ids => handleDeploy(request, ids)}/>
       ) : null}
+
+      {batchDeployVisible && selectedRequests.length > 0 && (
+        <BatchDeployModal
+          requests={selectedRequests}
+          onCancel={() => setBatchDeployVisible(false)}
+          onSuccess={handleBatchDeploySuccess}/>
+      )}
     </React.Fragment>
   )
 }

@@ -2,6 +2,7 @@
 # Copyright: (c) <spug.dev@gmail.com>
 # Released under the AGPL-3.0 License.
 from django.views.generic import View
+from django.db import transaction
 from django.db.models import F
 from django.conf import settings
 from django.http.response import HttpResponseBadRequest
@@ -9,15 +10,158 @@ from libs import json_response, JsonParser, Argument, human_datetime, auth, Attr
 from apps.deploy.models import DeployRequest
 from apps.app.models import Deploy, DeployExtend2
 from apps.repository.models import Repository
-from apps.deploy.utils import dispatch, Helper
+from apps.deploy.utils import (
+    dispatch,
+    Helper,
+    init_batch_state,
+    get_batch_state,
+    run_batch_serial,
+    run_batch_parallel_group,
+)
 from libs.locale import get_request_language
 from apps.host.models import Host
-from collections import defaultdict
+from collections import defaultdict, Counter
 from threading import Thread
 from datetime import datetime
 import subprocess
 import json
+import uuid
 import os
+
+
+def _check_deploy_perm(user, deploy):
+    if user.is_supper:
+        return True
+    perms = user.deploy_perms
+    return deploy.app_id in perms['apps'] and deploy.env_id in perms['envs']
+
+
+def _prepare_deploy_execution(req, mode='all', gray_host_ids=None):
+    deploy_status = json.loads(req.deploy_status)
+    if mode == 'gray':
+        if not gray_host_ids:
+            return None, False, None, '请选择灰度发布的主机'
+        host_ids = gray_host_ids
+    elif mode == 'fail':
+        host_ids = [int(k) for k, v in deploy_status.items() if v != '2' and k != 'local']
+    else:
+        host_ids = json.loads(req.host_ids)
+
+    with_local = False
+    hosts = Host.objects.filter(id__in=host_ids)
+    message = Helper.term_message('等待调度...        ')
+    outputs = {x.id: {'id': x.id, 'title': x.name, 'data': message} for x in hosts}
+    if req.deploy.extend == '1':
+        if req.repository_id:
+            if req.is_quick_deploy:
+                outputs['local'] = {
+                    'id': 'local',
+                    'status': 'success',
+                    'data': Helper.term_message('已构建完成忽略执行', 'warn')
+                }
+        else:
+            with_local = True
+            outputs['local'] = {'id': 'local', 'data': Helper.term_message('等待初始化...        ')}
+    elif req.deploy.extend == '2':
+        s_actions = json.loads(req.deploy.extend_obj.server_actions)
+        h_actions = json.loads(req.deploy.extend_obj.host_actions)
+        if s_actions:
+            if deploy_status.get('local') == '2':
+                outputs['local'] = {
+                    'id': 'local',
+                    'status': 'success',
+                    'data': Helper.term_message('已完成本地动作忽略执行', 'warn')
+                }
+            else:
+                with_local = True
+                outputs['local'] = {'id': 'local', 'data': Helper.term_message('等待初始化...        ')}
+        if not h_actions and 'local' in outputs:
+            outputs = {'local': outputs['local']}
+    else:
+        raise NotImplementedError
+    return host_ids, with_local, outputs, None
+
+
+def _prepare_ext1_fields(deploy, extra, host_ids, label=''):
+    def err(msg):
+        return None, f'{label}{msg}' if label else msg
+
+    if not isinstance(extra, list) or len(extra) == 0:
+        return err('请选择发布版本')
+    if not isinstance(host_ids, list) or len(host_ids) == 0:
+        return err('请选择要部署的主机')
+    try:
+        host_ids = sorted(int(x) for x in host_ids)
+    except (TypeError, ValueError):
+        return err('参数错误')
+
+    spug_version = Repository.make_spug_version(deploy.id)
+    repository_id = None
+    if extra[0] == 'tag':
+        if len(extra) < 2 or not extra[1]:
+            return err('请选择要发布的版本')
+        version = extra[1]
+        norm_extra = extra
+    elif extra[0] == 'branch':
+        if len(extra) < 3 or not extra[1] or not extra[2]:
+            return err('请选择要发布的分支及Commit ID')
+        version = f'{extra[1]}#{extra[2][:6]}'
+        norm_extra = extra
+    elif extra[0] == 'repository':
+        if len(extra) < 2 or not extra[1]:
+            return err('请选择要发布的版本')
+        repository = Repository.objects.filter(pk=extra[1]).first()
+        if not repository:
+            return err('未找到指定构建记录')
+        repository_id = repository.id
+        version = repository.version
+        spug_version = repository.spug_version
+        norm_extra = ['repository'] + json.loads(repository.extra)
+    else:
+        return err('参数错误')
+
+    fields = AttrDict(
+        deploy_id=deploy.id,
+        repository_id=repository_id,
+        version=version,
+        spug_version=spug_version,
+        extra=json.dumps(norm_extra),
+        status='0' if deploy.is_audit else '1',
+        host_ids=json.dumps(host_ids),
+    )
+    return fields, None
+
+
+def _prepare_ext2_fields(deploy, name, extra, host_ids, version='', label=''):
+    def err(msg):
+        return None, f'{label}{msg}' if label else msg
+
+    if not isinstance(host_ids, list) or len(host_ids) == 0:
+        return err('请选择要部署的主机')
+    try:
+        host_ids = [int(x) for x in host_ids]
+    except (TypeError, ValueError):
+        return err('参数错误')
+
+    if DeployExtend2.objects.filter(deploy=deploy, host_actions__contains='"src_mode": "1"').exists():
+        if not isinstance(extra, dict) or not extra.get('path'):
+            return err('该应用的发布配置中使用了数据传输动作且设置为发布时上传，请上传要传输的数据')
+        spug_version = extra['path']
+        norm_extra = json.dumps(extra)
+    else:
+        spug_version = Repository.make_spug_version(deploy.id)
+        norm_extra = ''
+
+    fields = AttrDict(
+        deploy_id=deploy.id,
+        name=name.replace("'", ''),
+        version=version or '',
+        spug_version=spug_version,
+        extra=norm_extra,
+        status='0' if deploy.is_audit else '1',
+        host_ids=json.dumps(host_ids),
+    )
+    return fields, None
 
 
 class RequestView(View):
@@ -139,48 +283,9 @@ class RequestDetailView(View):
             if req.status not in ('1', '-3', '4'):
                 return json_response(error='该申请单当前状态还不能执行发布')
 
-            deploy_status = json.loads(req.deploy_status)
-            if form.mode == 'gray':
-                if not form.host_ids:
-                    return json_response(error='请选择灰度发布的主机')
-                host_ids = form.host_ids
-            elif form.mode == 'fail':
-                host_ids = [int(k) for k, v in deploy_status.items() if v != '2' and k != 'local']
-            else:
-                host_ids = json.loads(req.host_ids)
-
-            with_local = False
-            hosts = Host.objects.filter(id__in=host_ids)
-            message = Helper.term_message('等待调度...        ')
-            outputs = {x.id: {'id': x.id, 'title': x.name, 'data': message} for x in hosts}
-            if req.deploy.extend == '1':
-                if req.repository_id:
-                    if req.is_quick_deploy:
-                        outputs['local'] = {
-                            'id': 'local',
-                            'status': 'success',
-                            'data': Helper.term_message('已构建完成忽略执行', 'warn')
-                        }
-                else:
-                    with_local = True
-                    outputs['local'] = {'id': 'local', 'data': Helper.term_message('等待初始化...        ')}
-            elif req.deploy.extend == '2':
-                s_actions = json.loads(req.deploy.extend_obj.server_actions)
-                h_actions = json.loads(req.deploy.extend_obj.host_actions)
-                if s_actions:
-                    if deploy_status.get('local') == '2':
-                        outputs['local'] = {
-                            'id': 'local',
-                            'status': 'success',
-                            'data': Helper.term_message('已完成本地动作忽略执行', 'warn')
-                        }
-                    else:
-                        with_local = True
-                        outputs['local'] = {'id': 'local', 'data': Helper.term_message('等待初始化...        ')}
-                if not h_actions and 'local' in outputs:
-                    outputs = {'local': outputs['local']}
-            else:
-                raise NotImplementedError
+            host_ids, with_local, outputs, err = _prepare_deploy_execution(req, form.mode, form.host_ids)
+            if err:
+                return json_response(error=err)
 
             req.status = '2'
             req.do_at = human_datetime()
@@ -227,31 +332,10 @@ def post_request_ext1(request):
     ).parse(request.body)
     if error is None:
         deploy = Deploy.objects.get(pk=form.deploy_id)
-        form.spug_version = Repository.make_spug_version(deploy.id)
-        # reset the link to a built artifact, an edit may switch back to git
-        form.repository_id = None
-        if form.extra[0] == 'tag':
-            if not form.extra[1]:
-                return json_response(error='请选择要发布的版本')
-            form.version = form.extra[1]
-        elif form.extra[0] == 'branch':
-            if not form.extra[2]:
-                return json_response(error='请选择要发布的分支及Commit ID')
-            form.version = f'{form.extra[1]}#{form.extra[2][:6]}'
-        elif form.extra[0] == 'repository':
-            if not form.extra[1]:
-                return json_response(error='请选择要发布的版本')
-            repository = Repository.objects.get(pk=form.extra[1])
-            form.repository_id = repository.id
-            form.version = repository.version
-            form.spug_version = repository.spug_version
-            form.extra = ['repository'] + json.loads(repository.extra)
-        else:
-            return json_response(error='参数错误')
-
-        form.extra = json.dumps(form.extra)
-        form.status = '0' if deploy.is_audit else '1'
-        form.host_ids = json.dumps(sorted(form.host_ids))
+        fields, err = _prepare_ext1_fields(deploy, form.extra, form.host_ids)
+        if err:
+            return json_response(error=err)
+        form.update(fields)
         if form.id:
             req = DeployRequest.objects.get(pk=form.id)
             is_required_notify = deploy.is_audit and req.status == '-1'
@@ -315,16 +399,10 @@ def post_request_ext2(request):
         if not deploy:
             return json_response(error='未找到该发布配置')
         extra = form.pop('extra')
-        if DeployExtend2.objects.filter(deploy=deploy, host_actions__contains='"src_mode": "1"').exists():
-            if not extra:
-                return json_response(error='该应用的发布配置中使用了数据传输动作且设置为发布时上传，请上传要传输的数据')
-            form.spug_version = extra['path']
-            form.extra = json.dumps(extra)
-        else:
-            form.spug_version = Repository.make_spug_version(deploy.id)
-        form.name = form.name.replace("'", '')
-        form.status = '0' if deploy.is_audit else '1'
-        form.host_ids = json.dumps(form.host_ids)
+        fields, err = _prepare_ext2_fields(deploy, form.name, extra, form.host_ids, form.version)
+        if err:
+            return json_response(error=err)
+        form.update(fields)
         if form.id:
             req = DeployRequest.objects.get(pk=form.id)
             is_required_notify = deploy.is_audit and req.status == '-1'
@@ -336,6 +414,227 @@ def post_request_ext2(request):
         if is_required_notify:
             Thread(target=Helper.send_deploy_notify, args=(req, 'approve_req')).start()
     return json_response(error=error)
+
+
+@auth('deploy.request.add')
+def post_request_batch(request):
+    form, error = JsonParser(
+        Argument('name', help='请输入申请标题'),
+        Argument('desc', required=False),
+        Argument('plan', required=False),
+        Argument('items', type=list, filter=lambda x: len(x) > 0, help='请至少选择一个应用'),
+    ).parse(request.body)
+    if error is not None:
+        return json_response(error=error)
+
+    deploy_ids = []
+    for item in form['items']:
+        if not isinstance(item, dict):
+            return json_response(error='参数错误')
+        try:
+            deploy_ids.append(int(item.get('deploy_id')))
+        except (TypeError, ValueError):
+            return json_response(error='参数错误')
+
+    deploys = {
+        d.id: d
+        for d in Deploy.objects.select_related('app', 'env').filter(pk__in=deploy_ids)
+    }
+    app_counts = Counter(deploys[d_id].app_id for d_id in deploy_ids if d_id in deploys)
+
+    to_create = []
+    for item, deploy_id in zip(form['items'], deploy_ids):
+        deploy = deploys.get(deploy_id)
+        if not deploy:
+            return json_response(error='未找到该发布配置')
+        if not _check_deploy_perm(request.user, deploy):
+            return json_response(error='权限拒绝')
+
+        label = f'【{deploy.app.name}({deploy.env.name})】' if app_counts[deploy.app_id] > 1 else f'【{deploy.app.name}】'
+        item_name = (item.get('name') or form.name or '').strip()
+        if not item_name:
+            return json_response(error=f'{label}请输入申请标题')
+        item_desc = item.get('desc') if 'desc' in item else form.desc
+        item_plan = item.get('plan') if 'plan' in item else form.plan
+        if item_plan == '':
+            item_plan = None
+        host_ids = item.get('host_ids')
+
+        if deploy.extend == '1':
+            fields, err = _prepare_ext1_fields(deploy, item.get('extra'), host_ids, label=label)
+            if err:
+                return json_response(error=err)
+            fields.update(name=item_name, desc=item_desc, plan=item_plan, type='1')
+        elif deploy.extend == '2':
+            fields, err = _prepare_ext2_fields(
+                deploy, item_name, item.get('extra'), host_ids, item.get('version') or '', label=label
+            )
+            if err:
+                return json_response(error=err)
+            fields.update(desc=item_desc, plan=item_plan, type='1')
+        else:
+            return json_response(error=f'{label}参数错误')
+        to_create.append(fields)
+
+    created = []
+    with transaction.atomic():
+        for fields in to_create:
+            req = DeployRequest.objects.create(created_by=request.user, **fields)
+            created.append(req)
+
+    for req in created:
+        if req.deploy.is_audit:
+            Thread(target=Helper.send_deploy_notify, args=(req, 'approve_req')).start()
+
+    return json_response({'count': len(created), 'ids': [r.id for r in created]})
+
+
+@auth('deploy.request.do')
+def post_request_batch_do(request):
+    form, error = JsonParser(
+        Argument('ids', type=list, filter=lambda x: len(x) > 0, help='请选择要发布的申请'),
+        Argument('mode', default='parallel', filter=lambda x: x in ('parallel', 'serial'), help='参数错误'),
+        Argument('stop_on_error', type=bool, default=True),
+    ).parse(request.body)
+    if error is not None:
+        return json_response(error=error)
+
+    seen = set()
+    ids = []
+    for raw_id in form.ids:
+        try:
+            r_id = int(raw_id)
+        except (TypeError, ValueError):
+            return json_response(error='参数错误')
+        if r_id not in seen:
+            seen.add(r_id)
+            ids.append(r_id)
+
+    now_str = human_datetime()
+    plan_items = []
+    response_items = []
+    initial_state_map = {}
+    parallel_groups = {}
+
+    with transaction.atomic():
+        query = {'pk__in': ids}
+        if not request.user.is_supper:
+            perms = request.user.deploy_perms
+            query['deploy__app_id__in'] = perms['apps']
+            query['deploy__env_id__in'] = perms['envs']
+        reqs = DeployRequest.objects.select_for_update().select_related(
+            'deploy', 'deploy__app', 'deploy__env'
+        ).filter(**query)
+        req_map = {r.id: r for r in reqs}
+        for r_id in ids:
+            if r_id not in req_map:
+                return json_response(error='未找到指定发布申请')
+
+        ordered_reqs = [req_map[r_id] for r_id in ids]
+        for req in ordered_reqs:
+            if req.status != '1':
+                return json_response(error=f'发布申请【{req.name}】当前状态不是待发布，无法批量发布')
+
+        for idx, req in enumerate(ordered_reqs):
+            host_ids, with_local, outputs, err = _prepare_deploy_execution(req, 'all')
+            if err:
+                return json_response(error=err)
+
+            if form.mode == 'serial':
+                start_now = idx == 0
+                plan_items.append((req.id, host_ids, with_local))
+            else:
+                group = parallel_groups.setdefault(req.deploy_id, [])
+                start_now = len(group) == 0
+                group.append((req.id, host_ids, with_local))
+
+            if start_now:
+                req.status = '2'
+                req.do_at = now_str
+                req.do_by = request.user
+                req.save()
+                batch_status = 'doing'
+            else:
+                batch_status = 'waiting'
+
+            initial_state_map[req.id] = batch_status
+            response_items.append({
+                'id': req.id,
+                'name': req.name,
+                'app_name': req.deploy.app.name,
+                'env_name': req.deploy.env.name,
+                'version': req.version,
+                'app_extend': req.deploy.extend,
+                'token': req.deploy_key,
+                'batch_status': batch_status,
+                'outputs': outputs,
+            })
+
+    batch_id = uuid.uuid4().hex
+    init_batch_state(batch_id, initial_state_map)
+    language = get_request_language(request)
+    if form.mode == 'serial':
+        Thread(
+            target=run_batch_serial,
+            args=(batch_id, plan_items, request.user.id, form.stop_on_error, language)
+        ).start()
+    else:
+        for group_items in parallel_groups.values():
+            Thread(
+                target=run_batch_parallel_group,
+                args=(batch_id, group_items, request.user.id, language)
+            ).start()
+
+    return json_response({
+        'batch_id': batch_id,
+        'mode': form.mode,
+        'items': response_items,
+    })
+
+
+@auth('deploy.request.view')
+def get_request_batch_status(request):
+    form, error = JsonParser(
+        Argument('ids', help='参数错误'),
+        Argument('batch_id', required=False),
+    ).parse(request.GET)
+    if error is not None:
+        return json_response(error=error)
+
+    try:
+        id_list = [int(x) for x in str(form.ids).split(',') if x.strip()]
+    except ValueError:
+        return json_response(error='参数错误')
+    if not id_list:
+        return json_response(error='参数错误')
+
+    query = {'pk__in': id_list}
+    if not request.user.is_supper:
+        perms = request.user.deploy_perms
+        query['deploy__app_id__in'] = perms['apps']
+        query['deploy__env_id__in'] = perms['envs']
+
+    batch_states = get_batch_state(form.batch_id) if form.batch_id else {}
+    data = {}
+    for req in DeployRequest.objects.filter(**query):
+        if req.status == '2':
+            derived = 'doing'
+        elif req.status in ('3', '4'):
+            derived = 'success'
+        elif req.status == '-3':
+            derived = 'error'
+        elif req.status == '1':
+            derived = 'waiting'
+        else:
+            derived = 'error'
+        data[str(req.id)] = {
+            'status': req.status,
+            'status_alias': req.get_status_display(),
+            'reason': req.reason,
+            'deploy_status': json.loads(req.deploy_status),
+            'batch_status': batch_states.get(str(req.id)) or derived,
+        }
+    return json_response(data)
 
 
 @auth('deploy.request.view')

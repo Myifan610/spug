@@ -2,11 +2,24 @@
 # Copyright: (c) <spug.dev@gmail.com>
 # Released under the AGPL-3.0 License.
 from django.conf import settings
+from threading import Lock
 from apps.app.models import Deploy
 from apps.setting.utils import AppSetting
 from libs.gitlib import Git
 import shutil
 import os
+
+_repo_locks_guard = Lock()
+_repo_locks = {}
+
+
+def _get_repo_lock(deploy_id):
+    with _repo_locks_guard:
+        lock = _repo_locks.get(deploy_id)
+        if lock is None:
+            lock = Lock()
+            _repo_locks[deploy_id] = lock
+        return lock
 
 
 def parse_envs(text):
@@ -21,21 +34,24 @@ def parse_envs(text):
 
 
 def fetch_versions(deploy: Deploy):
-    os.makedirs(settings.REPOS_DIR, exist_ok=True)
-    git_repo = deploy.extend_obj.git_repo
-    repo_dir = os.path.join(settings.REPOS_DIR, str(deploy.id))
-    pkey = AppSetting.get_default('private_key')
-    with Git(git_repo, repo_dir, pkey) as git:
-        return git.fetch_branches_tags()
+    with _get_repo_lock(deploy.id):
+        os.makedirs(settings.REPOS_DIR, exist_ok=True)
+        git_repo = deploy.extend_obj.git_repo
+        repo_dir = os.path.join(settings.REPOS_DIR, str(deploy.id))
+        pkey = AppSetting.get_default('private_key')
+        with Git(git_repo, repo_dir, pkey) as git:
+            return git.fetch_branches_tags()
 
 
 def fetch_repo(deploy_id, git_repo):
-    os.makedirs(settings.REPOS_DIR, exist_ok=True)
-    repo_dir = os.path.join(settings.REPOS_DIR, str(deploy_id))
-    pkey = AppSetting.get_default('private_key')
-    with Git(git_repo, repo_dir, pkey) as git:
-        return git.fetch_branches_tags()
+    with _get_repo_lock(deploy_id):
+        os.makedirs(settings.REPOS_DIR, exist_ok=True)
+        repo_dir = os.path.join(settings.REPOS_DIR, str(deploy_id))
+        pkey = AppSetting.get_default('private_key')
+        with Git(git_repo, repo_dir, pkey) as git:
+            return git.fetch_branches_tags()
 
 
 def remove_repo(deploy_id):
-    shutil.rmtree(os.path.join(settings.REPOS_DIR, str(deploy_id)), True)
+    with _get_repo_lock(deploy_id):
+        shutil.rmtree(os.path.join(settings.REPOS_DIR, str(deploy_id)), True)

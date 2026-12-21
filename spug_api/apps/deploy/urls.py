@@ -8,6 +8,9 @@ from .views import *
 urlpatterns = [
     path('request/', RequestView.as_view()),
     path('request/info/', get_request_info),
+    path('request/batch/', post_request_batch),
+    path('request/batch/do/', post_request_batch_do),
+    path('request/batch/status/', get_request_batch_status),
     path('request/ext1/', post_request_ext1),
     path('request/ext1/rollback/', post_request_ext1_rollback),
     path('request/ext2/', post_request_ext2),

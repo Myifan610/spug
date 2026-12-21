@@ -3,8 +3,8 @@
 # Released under the AGPL-3.0 License.
 from django_redis import get_redis_connection
 from django.conf import settings
-from django.db import close_old_connections
-from libs.utils import AttrDict
+from django.db import close_old_connections, transaction
+from libs.utils import AttrDict, human_datetime
 from apps.config.utils import compose_configs
 from apps.deploy.models import DeployRequest
 from apps.deploy.helper import Helper, SpugError
@@ -14,6 +14,7 @@ import json
 import uuid
 
 REPOS_DIR = settings.REPOS_DIR
+BATCH_STATE_TTL = 7200
 
 
 def dispatch_all(req):
@@ -88,3 +89,96 @@ def dispatch(req, deploy_host_ids, with_local, language='zh'):
         req.status = request.status
         helper.clear()
         Helper.send_deploy_notify(req)
+
+
+def _batch_state_key(batch_id):
+    return f'{settings.REQUEST_KEY}:batch:{batch_id}'
+
+
+def init_batch_state(batch_id, state_map):
+    if not state_map:
+        return
+    rds = get_redis_connection()
+    key = _batch_state_key(batch_id)
+    rds.delete(key)
+    rds.hset(key, mapping={str(k): v for k, v in state_map.items()})
+    rds.expire(key, BATCH_STATE_TTL)
+
+
+def set_batch_state(batch_id, mapping):
+    if not mapping:
+        return
+    rds = get_redis_connection()
+    key = _batch_state_key(batch_id)
+    rds.hset(key, mapping={str(k): v for k, v in mapping.items()})
+    rds.expire(key, BATCH_STATE_TTL)
+
+
+def get_batch_state(batch_id):
+    if not batch_id:
+        return {}
+    rds = get_redis_connection()
+    raw = rds.hgetall(_batch_state_key(batch_id)) or {}
+    return {
+        (k.decode() if isinstance(k, bytes) else str(k)): (v.decode() if isinstance(v, bytes) else str(v))
+        for k, v in raw.items()
+    }
+
+
+def run_batch_serial(batch_id, plan_items, user_id, stop_on_error=True, language='zh'):
+    """Run a list of (req_id, host_ids, with_local) sequentially.
+
+    The first item is already transitioned to status='2' by the view before spawning.
+    """
+    try:
+        for idx, (req_id, host_ids, with_local) in enumerate(plan_items):
+            if idx == 0:
+                req = DeployRequest.objects.select_related(
+                    'deploy', 'deploy__app', 'deploy__env'
+                ).filter(pk=req_id).first()
+                if not req:
+                    set_batch_state(batch_id, {req_id: 'skipped'})
+                    if stop_on_error:
+                        remaining = {item[0]: 'skipped' for item in plan_items[idx + 1:]}
+                        set_batch_state(batch_id, remaining)
+                        break
+                    continue
+            else:
+                with transaction.atomic():
+                    req = DeployRequest.objects.select_for_update().select_related(
+                        'deploy', 'deploy__app', 'deploy__env'
+                    ).filter(pk=req_id).first()
+                    if not req or req.status != '1':
+                        set_batch_state(batch_id, {req_id: 'skipped'})
+                        if stop_on_error:
+                            remaining = {item[0]: 'skipped' for item in plan_items[idx + 1:]}
+                            set_batch_state(batch_id, remaining)
+                            break
+                        continue
+                    req.status = '2'
+                    req.do_at = human_datetime()
+                    req.do_by_id = user_id
+                    req.save()
+                set_batch_state(batch_id, {req_id: 'doing'})
+
+            try:
+                dispatch(req, host_ids, with_local, language)
+            except Exception:
+                # dispatch updates DB status in its finally block before re-raising
+                pass
+
+            latest = DeployRequest.objects.filter(pk=req_id).values_list('status', flat=True).first()
+            status = latest if latest is not None else req.status
+            final_state = 'success' if status in ('3', '4') else 'error'
+            set_batch_state(batch_id, {req_id: final_state})
+            if final_state == 'error' and stop_on_error:
+                remaining = {item[0]: 'skipped' for item in plan_items[idx + 1:]}
+                set_batch_state(batch_id, remaining)
+                break
+    finally:
+        close_old_connections()
+
+
+def run_batch_parallel_group(batch_id, group_items, user_id, language='zh'):
+    """Run items sharing the same deploy_id sequentially inside a parallel batch group."""
+    run_batch_serial(batch_id, group_items, user_id, stop_on_error=False, language=language)
